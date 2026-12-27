@@ -26,7 +26,7 @@ dependencyResolutionManagement {
 }
 
 // app/build.gradle.kts
-implementation("com.github.HubChat-ai:HubChat-android:1.0.4")
+implementation("com.github.HubChat-ai:HubChat-android:1.1.0")
 ```
 
 ## استفاده
