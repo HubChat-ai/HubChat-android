@@ -1,16 +1,14 @@
 package ir.hubchat.sdk
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.content.Intent
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 
@@ -19,7 +17,15 @@ class HubChatActivity : AppCompatActivity() {
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var container: FrameLayout
 
-    private val picker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+    private val closeRequest: () -> Unit = { finish() }
+
+    private val fileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean = { callback, params ->
+        fileCallback?.onReceiveValue(null)
+        fileCallback = callback
+        runCatching { picker.launch(params.createIntent()); true }.getOrElse { fileCallback = null; false }
+    }
+
+    private val picker: ActivityResultLauncher<Intent> = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data))
         fileCallback = null
     }
@@ -33,26 +39,8 @@ class HubChatActivity : AppCompatActivity() {
         (webView.parent as? ViewGroup)?.removeView(webView)
         container.addView(webView, FrameLayout.LayoutParams(-1, -1))
 
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val url = request.url
-                // Links to other sites/apps (Telegram, phone, mail...) open outside the panel.
-                if (url.host != Uri.parse(HubChat.widgetUrl).host) {
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
-                    return true
-                }
-                return false
-            }
-        }
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
-                fileCallback?.onReceiveValue(null)
-                fileCallback = callback
-                return runCatching { picker.launch(params.createIntent()); true }.getOrElse { fileCallback = null; false }
-            }
-        }
-
-        HubChat.closeRequest = { finish() }
+        HubChat.closeRequest = closeRequest
+        HubChat.fileChooser = fileChooser
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = finish()
         })
@@ -60,9 +48,14 @@ class HubChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        HubChat.closed()
-        HubChat.closeRequest = null
-        HubChat.webView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        fileCallback?.onReceiveValue(null)
+        // A newer panel may already have taken over the shared WebView and these hooks.
+        if (HubChat.closeRequest === closeRequest) {
+            HubChat.closeRequest = null
+            HubChat.fileChooser = null
+            HubChat.closed()
+        }
+        container.removeAllViews()
         super.onDestroy()
     }
 }

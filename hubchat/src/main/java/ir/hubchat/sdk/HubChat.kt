@@ -3,11 +3,20 @@ package ir.hubchat.sdk
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -60,6 +69,10 @@ object HubChat {
     internal var webView: WebView? = null
         private set
 
+    /** True once the page listens for messages; anything sent earlier would be lost. */
+    private var ready = false
+    private var loadFailed = false
+
     val widgetUrl: String get() = "${baseUrl.trimEnd('/')}/widget/$widgetKey"
 
     @JvmStatic
@@ -74,6 +87,7 @@ object HubChat {
     @JvmStatic
     fun open(context: Context) {
         ensureWebView(context.applicationContext)
+        if (loadFailed) loadPage()
         context.startActivity(Intent(context, HubChatActivity::class.java).apply {
             if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
@@ -98,7 +112,7 @@ object HubChat {
         val path = name.trim().trimStart('/')
         if (path.isEmpty()) return
         screen = JSONObject().put("source", "hubchat-loader").put("type", "page")
-            .put("url", "app://screen/" + android.net.Uri.encode(path, "/"))
+            .put("url", "app://screen/" + Uri.encode(path, "/"))
             .put("title", title ?: name)
         main.post { sendScreen() }
     }
@@ -125,7 +139,7 @@ object HubChat {
     }
 
     internal fun sendIdentity() {
-        val view = webView ?: return
+        val view = webView?.takeIf { ready } ?: return
         if (pendingLogout) {
             pendingLogout = false
             view.evaluateJavascript("window.postMessage({source:'hubchat-loader',type:'logout'},'*');", null)
@@ -135,10 +149,12 @@ object HubChat {
 
     internal fun sendScreen() {
         val payload = screen ?: return
+        if (!ready) return
         webView?.evaluateJavascript("window.postMessage($payload,'*');", null)
     }
 
     internal fun command(type: String) {
+        if (!ready) return
         webView?.evaluateJavascript("window.postMessage({source:'hubchat-loader',type:'$type'},'*');", null)
     }
 
@@ -155,9 +171,13 @@ object HubChat {
 
     internal var closeRequest: (() -> Unit)? = null
 
+    /** Set by the open panel; picking a file needs an activity. */
+    internal var fileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean)? = null
+
     private fun setUnread(count: Int) {
         unread = count
-        listeners.forEach { it.onUnreadChanged(count) }
+        // A copy, so a listener may add or remove listeners.
+        listeners.toList().forEach { it.onUnreadChanged(count) }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -169,13 +189,58 @@ object HubChat {
             settings.mediaPlaybackRequiresUserGesture = false
             setBackgroundColor(Color.parseColor("#f4f6fa"))
             addJavascriptInterface(Bridge(), "HubChatBridge")
-            loadUrl(widgetUrl)
+            // The WebView outlives every activity, so its clients must not hold one.
+            webViewClient = PageClient()
+            webChromeClient = ChromeClient()
         }
+        loadPage()
+    }
+
+    private fun loadPage() {
+        ready = false
+        loadFailed = false
+        webView?.loadUrl(widgetUrl)
+    }
+
+    private class PageClient : WebViewClient() {
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            ready = false
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            if (request.isForMainFrame) loadFailed = true
+        }
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            // Links to other sites/apps (Telegram, phone, mail...) open outside the panel.
+            if (request.url.host == Uri.parse(widgetUrl).host) return false
+            runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, request.url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            return true
+        }
+
+        /** Without this the system kills the whole app when the page crashes or runs out of memory. */
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            if (view === webView) {
+                webView = null
+                ready = false
+                closeRequest?.invoke()
+            }
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.destroy()
+            return true
+        }
+    }
+
+    private class ChromeClient : WebChromeClient() {
+        override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean =
+            fileChooser?.invoke(callback, params) ?: false
     }
 
     private fun fetchSettings() {
         try {
             val connection = URL("$widgetUrl/config").openConnection() as HttpURLConnection
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 10_000
             val body = connection.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body).getJSONObject("settings")
             fun text(key: String) = json.optString(key, "").takeIf { it.isNotBlank() && it != "null" }
@@ -205,6 +270,7 @@ object HubChat {
                 when (val type = data.optString("type")) {
                     "close" -> closeRequest?.invoke()
                     "ready" -> {
+                        ready = true
                         sendScreen()
                         sendIdentity()
                         if (isOpen) command("open")
@@ -212,7 +278,7 @@ object HubChat {
                     "unread" -> if (!isOpen) setUnread(data.optInt("count", unread + 1))
                     else -> Unit
                 }
-                listeners.forEach { it.onEvent(data.optString("type"), data) }
+                listeners.toList().forEach { it.onEvent(data.optString("type"), data) }
             }
         }
     }
