@@ -78,3 +78,8 @@ HubChat.logout() // هنگام خروج از حساب
 - مستندات: https://hubchat.ir/docs/connect-channel/mobile_sdk
 - گزارش مشکل: بخش Issues همین مخزن
 - وب‌سایت: https://hubchat.ir
+
+## مجوز
+Copyright 2026 HubChat
+
+این SDK تحت مجوز [Apache License 2.0](LICENSE) منتشر می‌شود. نسخه‌های 1.1.0 و قبل از آن تحت مجوز MIT هستند.
